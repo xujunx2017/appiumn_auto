@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JSON 比对与转换工具</title>
+  <style>
+    :root { --bg:#0f172a; --panel:#111827; --muted:#94a3b8; --text:#e5e7eb; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
+    html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,"Helvetica Neue",Arial;}
+    h1{font-size:18px;margin:16px 0}
+    h2{font-size:16px;margin:12px 0}
+    .container{max-width:1200px;margin:0 auto;padding:16px}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+    .panel{background:var(--panel);border:1px solid #1f2937;border-radius:10px;padding:12px}
+    textarea{width:100%;min-height:220px;background:#0b1220;color:var(--text);border:1px solid #1f2937;border-radius:8px;padding:10px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+    .row{display:flex;gap:8px;flex-wrap:wrap}
+    button{background:#1f2937;color:var(--text);border:1px solid #2b3544;border-radius:8px;padding:8px 12px;cursor:pointer}
+    button.primary{background:var(--blue);border-color:transparent}
+    button.success{background:var(--green);border-color:transparent}
+    button.warning{background:var(--amber);border-color:transparent}
+    button.danger{background:var(--red);border-color:transparent}
+    .small{font-size:12px;color:var(--muted)}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+    .kvs{display:grid;grid-template-columns:180px 1fr;gap:6px;align-items:center}
+    .summary{margin-top:8px;padding:8px;border-radius:8px;background:#0b1220;border:1px solid #1f2937}
+    .tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid #334155;color:#cbd5e1;background:#0b1220}
+    .tag.ok{border-color:#14532d;background:#052e16;color:#86efac}
+    .tag.bad{border-color:#7f1d1d;background:#450a0a;color:#fecaca}
+    .tag.warn{border-color:#7c2d12;background:#431407;color:#fed7aa}
+    details{border:1px solid #1f2937;border-radius:8px;padding:8px;background:#0b1220}
+    details+details{margin-top:8px}
+    table{width:100%;border-collapse:collapse}
+    th,td{border:1px solid #1f2937;padding:6px 8px;vertical-align:top}
+    th{background:#0b1220;color:#cbd5e1}
+    tr.ok td{background:#052e16}
+    tr.bad td{background:#450a0a}
+    tr.warn td{background:#431407}
+    code{background:#0b1220;border:1px solid #1f2937;padding:0 4px;border-radius:4px}
+  </style>
+  <script>
+    // Helpers
+    const $ = (sel, root=document) => root.querySelector(sel);
+    const $$ = (sel, root=document) => Array.from(root.querySelectorAll(sel));
+
+    function safeParseJSON(text){
+      try{ return { ok:true, value: JSON.parse(text) }; }catch(e){ return { ok:false, error:e }; }
+    }
+
+    function isLikelyJsonObjectString(s){
+      if(typeof s !== 'string') return false;
+      const t = s.trim();
+      return (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'));
+    }
+
+    function toComparablePrimitive(v, strict){
+      if(strict) return String(v);
+      // numeric normalization if both numeric-like
+      const asNum = (x) => {
+        if (typeof x === 'number') return x;
+        if (typeof x === 'string' && x.trim() !== '' && !isNaN(Number(x))) return Number(x);
+        return null;
+      };
+      const n = asNum(v);
+      if(n !== null) return n;
+      return String(v).trim();
+    }
+
+    function deepCompare(a, b, { strict=false } = {}, pathPrefix=''){
+      const diffs = [];
+      const push = (type, path, leftVal, rightVal) => diffs.push({ type, path, leftVal, rightVal });
+
+      const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
+
+      if(Array.isArray(a) && Array.isArray(b)){
+        const maxLen = Math.max(a.length, b.length);
+        for(let i=0;i<maxLen;i++){
+          const p = `${pathPrefix}[${i}]`;
+          if(i >= a.length){ push('missing-left', p, undefined, b[i]); continue; }
+          if(i >= b.length){ push('missing-right', p, a[i], undefined); continue; }
+          diffs.push(...deepCompare(a[i], b[i], { strict }, p));
+        }
+        return diffs;
+      }
+
+      if(isObj(a) && isObj(b)){
+        const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+        for(const k of keys){
+          const p = pathPrefix ? `${pathPrefix}.${k}` : k;
+          if(!(k in a)) { push('missing-left', p, undefined, b[k]); continue; }
+          if(!(k in b)) { push('missing-right', p, a[k], undefined); continue; }
+          diffs.push(...deepCompare(a[k], b[k], { strict }, p));
+        }
+        return diffs;
+      }
+
+      // Primitive compare with normalization
+      const leftNorm = toComparablePrimitive(a, strict);
+      const rightNorm = toComparablePrimitive(b, strict);
+      if(leftNorm !== rightNorm){
+        push('diff', pathPrefix || '(root)', a, b);
+      }
+      return diffs;
+    }
+
+    function transformByTypeOutput(src){
+      const result = {};
+      if(!src || !Array.isArray(src.data)) return result;
+      for(const item of src.data){
+        const key = item && item.type;
+        if(!key) continue;
+        // Keep output as-is (string or null). If null -> 'null' to match示例
+        let val = item.output;
+        if(val === null || val === undefined) {
+          result[key] = 'null';
+        } else if (typeof val === 'string') {
+          result[key] = val;
+        } else {
+          // non-string (e.g., object) -> stringify to match expected
+          result[key] = JSON.stringify(val);
+        }
+      }
+      return result;
+    }
+
+    function pretty(obj){ return JSON.stringify(obj, null, 2); }
+
+    function buildSectionReport(sectionKey, leftVal, rightVal, strict){
+      // If both sides are JSON-string-like, parse and deep compare; otherwise string compare
+      const section = document.createElement('details');
+      section.open = true;
+      const summary = document.createElement('summary');
+      summary.className = 'row';
+
+      const title = document.createElement('span');
+      title.textContent = sectionKey;
+      summary.appendChild(title);
+
+      const statusTag = document.createElement('span');
+      statusTag.className = 'tag';
+
+      const bothJsonLike = isLikelyJsonObjectString(leftVal) && isLikelyJsonObjectString(rightVal);
+      if(bothJsonLike){
+        const leftParsed = safeParseJSON(leftVal);
+        const rightParsed = safeParseJSON(rightVal);
+        if(!leftParsed.ok || !rightParsed.ok){
+          statusTag.textContent = 'JSON 解析失败';
+          statusTag.classList.add('bad');
+          summary.appendChild(statusTag);
+          section.appendChild(summary);
+          const pre = document.createElement('pre');
+          pre.textContent = `左值解析: ${leftParsed.ok}\n右值解析: ${rightParsed.ok}`;
+          section.appendChild(pre);
+          return section;
+        }
+        const diffs = deepCompare(leftParsed.value, rightParsed.value, { strict });
+        const ok = diffs.length === 0;
+        statusTag.textContent = ok ? '完全一致' : `存在差异 ${diffs.length}`;
+        statusTag.classList.add(ok ? 'ok' : 'bad');
+        summary.appendChild(statusTag);
+        section.appendChild(summary);
+
+        if(!ok){
+          const table = document.createElement('table');
+          table.innerHTML = '<thead><tr><th>字段路径</th><th>左值</th><th>右值</th><th>状态</th></tr></thead>';
+          const tbody = document.createElement('tbody');
+          for(const d of diffs){
+            const tr = document.createElement('tr');
+            tr.className = d.type === 'diff' ? 'bad' : 'warn';
+            const tdPath = document.createElement('td'); tdPath.textContent = d.path;
+            const tdL = document.createElement('td'); tdL.textContent = typeof d.leftVal === 'object' ? JSON.stringify(d.leftVal) : String(d.leftVal);
+            const tdR = document.createElement('td'); tdR.textContent = typeof d.rightVal === 'object' ? JSON.stringify(d.rightVal) : String(d.rightVal);
+            const tdS = document.createElement('td'); tdS.textContent = d.type === 'diff' ? '值不同' : (d.type === 'missing-left' ? '左缺失' : '右缺失');
+            tr.appendChild(tdPath); tr.appendChild(tdL); tr.appendChild(tdR); tr.appendChild(tdS);
+            tbody.appendChild(tr);
+          }
+          table.appendChild(tbody);
+          section.appendChild(table);
+        }
+      } else {
+        const equal = String(leftVal) === String(rightVal);
+        statusTag.textContent = equal ? '一致' : '不一致';
+        statusTag.classList.add(equal ? 'ok' : 'bad');
+        summary.appendChild(statusTag);
+        section.appendChild(summary);
+
+        if(!equal){
+          const kv = document.createElement('div');
+          kv.className = 'kvs';
+          const l1 = document.createElement('div'); l1.textContent = '左值';
+          const v1 = document.createElement('div'); v1.innerHTML = `<code>${String(leftVal)}</code>`;
+          const l2 = document.createElement('div'); l2.textContent = '右值';
+          const v2 = document.createElement('div'); v2.innerHTML = `<code>${String(rightVal)}</code>`;
+          kv.appendChild(l1); kv.appendChild(v1); kv.appendChild(l2); kv.appendChild(v2);
+          section.appendChild(kv);
+        }
+      }
+      return section;
+    }
+
+    function compareMaps(leftMap, rightMap, strict){
+      const container = document.createElement('div');
+
+      // Summary
+      const leftKeys = new Set(Object.keys(leftMap || {}));
+      const rightKeys = new Set(Object.keys(rightMap || {}));
+      const allKeys = new Set([...leftKeys, ...rightKeys]);
+      const missingLeft = [...rightKeys].filter(k => !leftKeys.has(k));
+      const missingRight = [...leftKeys].filter(k => !rightKeys.has(k));
+
+      const summary = document.createElement('div');
+      summary.className = 'summary row';
+      const a = document.createElement('span'); a.innerHTML = `键总数 <strong>${allKeys.size}</strong>`; summary.appendChild(a);
+      const b = document.createElement('span'); b.innerHTML = `左缺失 <strong>${missingLeft.length}</strong>`; summary.appendChild(b);
+      const c = document.createElement('span'); c.innerHTML = `右缺失 <strong>${missingRight.length}</strong>`; summary.appendChild(c);
+      if(missingLeft.length){
+        const t = document.createElement('div'); t.className = 'small'; t.textContent = `左缺失: ${missingLeft.join(', ')}`; summary.appendChild(t);
+      }
+      if(missingRight.length){
+        const t = document.createElement('div'); t.className = 'small'; t.textContent = `右缺失: ${missingRight.join(', ')}`; summary.appendChild(t);
+      }
+      container.appendChild(summary);
+
+      for(const key of [...allKeys].sort()){
+        const leftVal = leftMap[key];
+        const rightVal = rightMap[key];
+        const section = buildSectionReport(key, leftVal, rightVal, strict);
+        container.appendChild(section);
+      }
+      return container;
+    }
+
+    function copyToClipboard(text){
+      navigator.clipboard.writeText(text).then(()=>{
+        alert('已复制到剪贴板');
+      }).catch(()=>{
+        // Fallback
+        const ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try{ document.execCommand('copy'); alert('已复制到剪贴板'); } finally { ta.remove(); }
+      });
+    }
+
+    // Sample data from the prompt
+    const sampleInput = {
+      "flag": "S",
+      "code": null,
+      "msg": null,
+      "data": [
+        {"id":4178,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385334000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"企业经营情况","title":"风险个案诊断报告","output":"{\"申请企业当前未结案由清单\": \"[]\", \"近十二个月商户结算总额\": \"-999999999\", \"申请企业当前是否失信被执行人\": \"-999999999\", \"申请企业3年内作为原告借贷纠纷已结案案件数量\": \"-999999999\", \"企业所属一级行业\": \"-999999999\", \"申请企业作为被告的民事案件未结案金额\": \"0\", \"企业登记状态\": \"-999999999\", \"企业所属四级行业\": \"-999999999\", \"申请企业2年内行政违法被告案件数量\": \"-999999999\", \"企业命中严重违法\": \"-999999999\", \"是否无实际经营公司\": \"-999999999\", \"近1年企业法人变更次数\": \"-999999999\", \"申请人是否为法定代表人\": \"-999999999\", \"申请企业近两年所有已结案件作为被告金额总计\": \"0\", \"企业所属二级行业\": \"-999999999\", \"企业营业执照到期日\": \"-999999999\", \"申请企业破产案件数量\": \"-999999999\", \"申请企业被执行未结案案件数\": \"-999999999\", \"近十二个月异常交易金额占比\": \"-999999999\", \"近2年企业法人变更次数\": \"-999999999\", \"申请企业被执行未结案金额\": \"0\", \"申请企业刑事案件数量\": \"-999999999\", \"申请企业作为被告未结案件数\": \"-999999999\", \"是否借壳经营\": \"-999999999\", \"申请企业有股权冻结记录且当前未解冻\": \"-999999999\", \"申请企业作为为被执行人近半年已结执行案件金额合计\": \"0\", \"是否套牌公司\": \"-999999999\", \"企业成立日期\": \"-999999999\", \"申请企业当前未结案件案号清单\": \"[]\", \"是否异地经营\": \"-999999999\", \"是否傀儡公司\": \"-999999999\", \"申请企业近半年非诉保全被申请人其他已结案金额\": \"0\", \"申请企业5年内刑事案件数量\": \"-999999999\", \"申请人股份比例\": \"-999999999\", \"最近一次法人变更距今时间\": \"-999999999\", \"企业命中异常名录\": \"-999999999\", \"企业注册资本\": \"-999999999\", \"申请企业近半年已结民事案件被告金额合计\": \"0\", \"申请企业被告未结案金额\": \"0\", \"企业所属三级行业\": \"-999999999\", \"申请人是否为股东\": \"-999999999\", \"企业类型\": \"-999999999\", \"申请企业成立距今时长\": \"-999999999\", \"申请企业未结案行政诉讼记录数\": \"-999999999\", \"申请企业当前命中限制高消费\": \"-999999999\", \"申请企业10年内金融及借贷类纠纷被告记录数量\": \"-999999999\", \"申请企业近3个月企业类型变更次数\": \"-999999999\", \"分析总结\": \"企业经营信息严重缺失，多数字段为无效值，无法评估企业经营稳定性；未结案由清单为空，无明显司法纠纷记录，但企业所属行业、注册资本、成立时间等关键信息缺失，难以判断企业实际经营状况，风险较高。\"}"},
+        {"id":4179,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385335000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"个人司法情况","title":"风险个案诊断报告","output":"{\"申请人当前未结案件案号\": [], \"申请人近两年所有已结案件作为被告金额总计\": \"0\", \"申请人当前命中限制高消费\": \"-999999999\", \"申请人5年内刑事案件数量\": \"-999999999\", \"申请人10年内金融及借贷类纠纷被告记录数量\": \"-999999999\", \"申请人作为被告未结案件数量\": \"-999999999\", \"申请人2年内行政违法被告案件数量\": \"-999999999\", \"申请人作为为被执行人近半年已结执行案件金额合计\": \"0\", \"申请人作为被告的民事案件未结案金额\": \"5000\", \"申请人当前未结案由清单\": [], \"申请人近半年非诉保全被申请人其他已结案金额\": \"0\", \"申请人未结案行政诉讼记录数\": \"-999999999\", \"申请人累计刑事案件总数\": \"-999999999\", \"申请人近半年已结民事案件被告金额合计\": \"0\", \"申请人破产案件数量\": \"-999999999\", \"申请人被执行未结案案件数\": \"-999999999\", \"申请人当前是否失信被执行人\": \"-999999999\", \"申请人被告未结案金额\": \"5000\", \"申请人3年内作为原告借贷纠纷已结案案件数量\": \"-999999999\", \"申请人被执行未结案金额\": \"-999999999\", \"分析总结\": \"申请人当前未结案件为空，但存在未结民事案件金额（5,000元），且命中限制高消费状态缺失，司法风险部分存在不确定性，需进一步核查。\"}"},
+        {"id":4180,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385335000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"关联人申请场景还原信息","title":"风险个案诊断报告","output":"{\"IP区县\": \"-999999999\", \"反欺诈标签列表\": [\"hgfh222\"], \"LBS详细地址\": \"广东省深圳市福田区沙头街道NEO企业大厦绿景NEO大厦\", \"LBS省份\": \"广东省\", \"IP\": \"10.94.40.47\", \"LBS城市\": \"深圳市\", \"GPS\": \"{\\\"latitude\\\":\\\"22.535744\\\",\\\"longitude\\\":\\\"114.029594\\\",\\\"altitude\\\":0,\\\"country\\\":\\\"中国\\\",\\\"province\\\":\\\"广东省\\\",\\\"city\\\":\\\"深圳市\\\",\\\"district\\\":\\\"福田区\\\",\\\"citycode\\\":\\\"0755\\\",\\\"adcode\\\":\\\"440304\\\",\\\"addrInfo\\\":\\\"广东省深圳市福田区沙头街道NEO企业大厦绿景NEO大厦\\\"}\", \"IP详细地址\": \"-999999999\", \"区域\": \"福田区\", \"IP省份\": \"-999999999\", \"特征指标\": \"深圳市\", \"IP城市\": \"-999999999\", \"消费贷决策标签\": \"[hgfh]\", \"企业经营地址\": \"倒计时电话号回电话\", \"LBS区县\": \"福田区\", \"分析总结\": \"IP和LBS地址均指向深圳市福田区，地址信息完整，但IP详细地址缺失；反欺诈标签为[hgfh222]，可能存在欺诈风险；企业经营地址信息异常（倒计时电话号回电话），需进一步核实真实性。\"}"},
+        {"id":4181,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385335000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"风险规则","title":"风险个案诊断报告","output":"null"},
+        {"id":4182,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385335000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"还款能力分析","title":"风险个案诊断报告","output":"{\"近6个月税票流水收入\": \"-999999999\", \"分析总结\": \"近6个月税票流水收入缺失，无法评估客户真实收入水平，还款能力无法判断，存在较大不确定性。\"}"},
+        {"id":4183,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385335000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"基础画像","title":"风险个案诊断报告","output":"{\"主营生意行业分类\": \"-999999999\", \"婚姻状况\": \"23\", \"民族\": \"汉族\", \"公司名称\": \"北京妙树托育服务有限公司\", \"学历\": \"3\", \"年龄\": \"30\", \"身份证地址\": \"广东省深圳市福田区上梅林中康路卓\", \"分析总结\": \"客户年龄30岁，汉族，学历信息缺失，婚姻状况异常（23），主营行业分类缺失，公司名称完整但行业信息缺失，身份证地址完整。整体基础信息不完整，需进一步核实补充。\"}"},
+        {"id":4184,"dateCreated":1757385334000,"createdBy":"","dateUpdated":1757385335000,"updatedBy":"","agentId":"risk_profile_analyse","uuid":"","conversationId":"68bf925a9d353fcdd3e4190d","messageId":"68bf925a9d353fcdd3e4190e","type":"信用习惯","title":"风险个案诊断报告","output":"{\"近24个月贷款贷记卡审批查询次数\": \"10\", \"未结清车贷余额\": \"-999999999\", \"贷款近24个月还款记录中近12个月出现2及2以上的记录数\": \"-999999999\", \"贷记卡近24个月还款记录中近12个月累计逾期次数\": \"-999999999\", \"按身份证号查询，近3个月在银行机构申请次数\": \"-999999999\", \"按身份证号查询，近3个月在非银机构申请次数\": \"-999999999\", \"按身份证号查询，近1个月在银行机构申请次数\": \"-999999999\", \"按身份证号查询，近12个月在非银机构申请次数\": \"-999999999\", \"所有贷款余额\": \"1.9544883E7\", \"按身份证号查询，近1个月在非银机构申请次数\": \"-999999999\", \"贷款近24个月还款记录中近12个月累计逾期次数\": \"-999999999\", \"按身份证号查询，近6个月在非银机构申请次数\": \"-999999999\", \"按身份证号查询，近6个月在银行机构申请次数\": \"-999999999\", \"未结清房贷余额\": \"70000.0\", \"按身份证号查询，近7天在非银机构申请次数\": \"-999999999\", \"贷记卡近24个月还款记录中近12个月出现2及2以上的记录数\": \"-999999999\", \"信用卡余额（包含贷记卡已用额度）\": \"154608.0\", \"当前或有负债（对外担保）余额\": \"180122\", \"分析总结\": \"客户近24个月贷款贷记卡审批查询次数为10次，存在频繁查询风险；信用卡余额较高（154,608元），且有或有负债（180,122元），还款能力存疑；房贷余额较低（70,000元），但贷款余额较高（19,544,883元），整体负债水平偏高，信用风险较高。\"}"}
+      ]
+    };
+
+    const sampleExpected = {
+      "企业经营情况": sampleInput.data[0].output,
+      "个人司法情况": sampleInput.data[1].output,
+      "关联人申请场景还原信息": sampleInput.data[2].output,
+      "风险规则": "null",
+      "还款能力分析": sampleInput.data[4].output,
+      "基础画像": sampleInput.data[5].output,
+      "信用习惯": sampleInput.data[6].output
+    };
+
+    window.addEventListener('DOMContentLoaded', () => {
+      const sourceTa = $('#source');
+      const transformedTa = $('#transformed');
+      const expectedTa = $('#expected');
+      const results = $('#results');
+      const strictCb = $('#strict');
+
+      $('#fillSample').addEventListener('click', () => {
+        sourceTa.value = pretty(sampleInput);
+        expectedTa.value = pretty(sampleExpected);
+      });
+
+      $('#toMap').addEventListener('click', () => {
+        const parsed = safeParseJSON(sourceTa.value.trim());
+        if(!parsed.ok){ alert('源 JSON 解析失败'); return; }
+        const map = transformByTypeOutput(parsed.value);
+        transformedTa.value = pretty(map);
+      });
+
+      $('#copyTransformed').addEventListener('click', () => {
+        if(!transformedTa.value.trim()){ alert('无可复制内容'); return; }
+        copyToClipboard(transformedTa.value);
+      });
+
+      $('#compare').addEventListener('click', () => {
+        results.innerHTML = '';
+        const leftParsed = safeParseJSON(transformedTa.value.trim());
+        const rightParsed = safeParseJSON(expectedTa.value.trim());
+        if(!leftParsed.ok){ alert('左侧（转换后）JSON 解析失败'); return; }
+        if(!rightParsed.ok){ alert('右侧（期望）JSON 解析失败'); return; }
+        const node = compareMaps(leftParsed.value, rightParsed.value, strictCb.checked);
+        results.appendChild(node);
+        results.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    });
+  </script>
+  </head>
+  <body>
+    <div class="container">
+      <h1>JSON 转换与比对</h1>
+      <div class="panel">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <div class="row">
+            <button id="fillSample" class="warning">填充示例</button>
+          </div>
+          <label class="row" style="align-items:center;gap:6px">
+            <input type="checkbox" id="strict" /> 严格字符串比较
+          </label>
+        </div>
+      </div>
+
+      <div class="grid" style="margin-top:16px">
+        <div class="panel">
+          <h2>源 JSON（含 data 数组）</h2>
+          <textarea id="source" placeholder="粘贴包含 data 数组的原始 JSON..."></textarea>
+          <div class="row" style="margin-top:8px">
+            <button id="toMap" class="primary">按 type->output 转换</button>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>转换结果（左侧参与比对）</h2>
+          <textarea id="transformed" placeholder="点击“按 type->output 转换”后展示结果..."></textarea>
+          <div class="row" style="margin-top:8px">
+            <button id="copyTransformed" class="success">复制转换结果</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <h2>期望 JSON（右侧参与比对，可手动输入）</h2>
+        <textarea id="expected" placeholder="粘贴或输入期望的目标 JSON（键为 type，值为字符串化 JSON 或字符串 'null'）..."></textarea>
+        <div class="row" style="margin-top:8px">
+          <button id="compare" class="primary">开始比对</button>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top:16px">
+        <h2>比对结果</h2>
+        <div id="results"></div>
+      </div>
+    </div>
+  </body>
+  </html>
+
