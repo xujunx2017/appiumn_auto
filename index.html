@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>风控文本转换与比对</title>
+  <style>
+    :root { --gap: 12px; --font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", Arial, sans-serif; --mono: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; --border: #e5e7eb; --muted: #6b7280; --bg: #0b1020; --panel: #0f1629; --ink: #e5e7eb; --accent: #60a5fa; --warn: #f59e0b; --error: #ef4444; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: var(--font); }
+    .app { max-width: 1200px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); }
+    header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; }
+    h1 { font-size: 18px; margin: 0 0 6px 0; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    label { display: block; margin-bottom: 6px; color: var(--muted); }
+    textarea, pre, input, button, select { font: var(--mono); color: var(--ink); background: #0b1222; border: 1px solid var(--border); border-radius: 6px; }
+    textarea { width: 100%; height: 280px; padding: 10px; resize: vertical; }
+    pre { margin: 0; padding: 10px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #0b1222; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button { padding: 8px 12px; cursor: pointer; background: #111a31; }
+    button.primary { background: var(--accent); color: #001326; border-color: transparent; }
+    .cols { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); }
+    .muted { color: var(--muted); font-size: 12px; }
+    .bad { background: rgba(239, 68, 68, .2); border-bottom: 1px dashed #ef4444; }
+    .mark { background: rgba(245, 158, 11, .25); }
+    .good { background: rgba(16, 185, 129, .18); }
+    .legend { display: flex; gap: 12px; font: var(--mono); }
+    .legend span { padding: 2px 6px; border-radius: 4px; border: 1px dashed var(--border); }
+    .small { height: 140px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div>
+        <h1>风控文本转换与比对</h1>
+        <div class="muted">在左侧粘贴原始 JSON；在右侧粘贴手动期望文本。点击转换并比对。</div>
+      </div>
+      <div class="legend">
+        <span class="bad">行差异</span>
+        <span class="mark">内联差异</span>
+        <span class="good">行一致</span>
+      </div>
+    </header>
+
+    <div class="row">
+      <div class="card">
+        <label>原始输入（JSON 对象或包含转义 JSON 的字段）</label>
+        <textarea id="inputJson" placeholder="在此粘贴 JSON"></textarea>
+        <div class="controls">
+          <button id="btnConvert" class="primary">转换为目标格式</button>
+          <button id="btnClear">清空</button>
+          <label class="muted"><input type="checkbox" id="ignoreSpaces" checked> 忽略行首尾空白与多空格</label>
+        </div>
+      </div>
+      <div class="card">
+        <label>手动期望文本</label>
+        <textarea id="inputExpected" placeholder="在此粘贴手动整理的目标文本"></textarea>
+      </div>
+    </div>
+
+    <div class="cols">
+      <div class="card">
+        <label>程序生成的目标格式文本</label>
+        <pre id="generated" class="small"></pre>
+      </div>
+      <div class="card">
+        <label>比对结果（逐行 + 内联差异）</label>
+        <pre id="diff"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const dom = {
+      inputJson: document.getElementById('inputJson'),
+      inputExpected: document.getElementById('inputExpected'),
+      btnConvert: document.getElementById('btnConvert'),
+      btnClear: document.getElementById('btnClear'),
+      generated: document.getElementById('generated'),
+      diff: document.getElementById('diff'),
+      ignoreSpaces: document.getElementById('ignoreSpaces')
+    };
+
+    function tryParseJson(maybeJson) {
+      try {
+        return JSON.parse(maybeJson);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function normalizeValue(value) {
+      if (value === null || value === undefined) return '';
+      if (typeof value === 'number') return String(value);
+      if (typeof value === 'boolean') return value ? 'true' : 'false';
+      if (Array.isArray(value)) return JSON.stringify(value, null, 0);
+      if (typeof value === 'object') return JSON.stringify(value, null, 0);
+      return String(value);
+    }
+
+    // Extract field safely from source, supporting nested strings that are JSON
+    function getFieldText(src, key) {
+      const raw = src[key];
+      if (raw === undefined) return '';
+      // If it looks like JSON object or array as string, parse once
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+          const parsed = tryParseJson(trimmed);
+          if (parsed != null) return parsed;
+        }
+      }
+      return raw;
+    }
+
+    function sectionSmartInsights(src) {
+      const text = (src['智能洞察'] || '').toString().trim();
+      if (!text) return '';
+      // Keep original lines; ensure header lines as required
+      const lines = [];
+      lines.push('🧠 智能洞察');
+      const riskIdx = text.indexOf('风险点：');
+      const summaryIdx = text.indexOf('分析总结：');
+      if (riskIdx >= 0) {
+        lines.push('风险点：');
+        const afterRisk = text.slice(riskIdx + '风险点：'.length).trim();
+        const beforeSummary = summaryIdx > riskIdx ? afterRisk.slice(0, summaryIdx - (riskIdx + '风险点：'.length)).trim() : afterRisk;
+        // split lines by common separators
+        const riskItems = beforeSummary.split(/\n+|；|;|\s{2,}/).map(s => s.trim()).filter(Boolean);
+        for (const item of riskItems) lines.push(item);
+      }
+      if (summaryIdx >= 0) {
+        const summary = text.slice(summaryIdx + '分析总结：'.length).trim();
+        lines.push('分析总结： ' + summary);
+      }
+      return lines.join('\n');
+    }
+
+    function sectionEnterprise(raw) {
+      const obj = getFieldText(raw, '企业经营情况');
+      const data = typeof obj === 'string' ? tryParseJson(obj) || {} : (obj || {});
+      const lines = [];
+      lines.push('企业经营情况');
+      const order = [
+        '申请企业当前未结案由清单',
+        '近十二个月商户结算总额',
+        '申请企业当前是否失信被执行人',
+        '申请企业3年内作为原告借贷纠纷已结案案件数量',
+        '企业所属一级行业',
+        '申请企业作为被告的民事案件未结案金额',
+        '企业登记状态',
+        '企业所属四级行业',
+        '申请企业2年内行政违法被告案件数量',
+        '企业命中严重违法',
+        '是否无实际经营公司',
+        '近1年企业法人变更次数',
+        '申请人是否为法定代表人',
+        '申请企业近两年所有已结案件作为被告金额总计',
+        '企业所属二级行业',
+        '企业营业执照到期日',
+        '申请企业破产案件数量',
+        '申请企业被执行未结案案件数',
+        '近十二个月异常交易金额占比',
+        '近2年企业法人变更次数',
+        '申请企业被执行未结案金额',
+        '申请企业刑事案件数量',
+        '申请企业作为被告未结案件数',
+        '是否借壳经营',
+        '申请企业有股权冻结记录且当前未解冻',
+        '申请企业作为为被执行人近半年已结执行案件金额合计',
+        '是否套牌公司',
+        '企业成立日期',
+        '申请企业当前未结案件案号清单',
+        '是否异地经营',
+        '是否傀儡公司',
+        '申请企业近半年非诉保全被申请人其他已结案金额',
+        '申请企业5年内刑事案件数量',
+        '申请人股份比例',
+        '最近一次法人变更距今时间',
+        '企业命中异常名录',
+        '企业注册资本',
+        '申请企业近半年已结民事案件被告金额合计',
+        '申请企业被告未结案金额',
+        '企业所属三级行业',
+        '申请人是否为股东',
+        '企业类型',
+        '申请企业成立距今时长',
+        '申请企业未结案行政诉讼记录数',
+        '申请企业当前命中限制高消费',
+        '申请企业10年内金融及借贷类纠纷被告记录数量',
+        '申请企业近3个月企业类型变更次数'
+      ];
+      for (const key of order) {
+        const v = normalizeValue(data[key]);
+        lines.push(key + ':');
+        lines.push(v === undefined ? '' : v);
+      }
+      lines.push('分析总结:');
+      lines.push(normalizeValue(data['分析总结'] ?? ''));
+      return lines.join('\n');
+    }
+
+    function sectionJudicial(raw) {
+      const obj = getFieldText(raw, '个人司法情况');
+      const data = typeof obj === 'string' ? tryParseJson(obj) || {} : (obj || {});
+      const lines = [];
+      lines.push('个人司法情况');
+      const order = [
+        '申请人当前未结案件案号',
+        '申请人近两年所有已结案件作为被告金额总计',
+        '申请人当前命中限制高消费',
+        '申请人5年内刑事案件数量',
+        '申请人10年内金融及借贷类纠纷被告记录数量',
+        '申请人作为被告未结案件数量',
+        '申请人2年内行政违法被告案件数量',
+        '申请人作为为被执行人近半年已结执行案件金额合计',
+        '申请人作为被告的民事案件未结案金额',
+        '申请人当前未结案由清单',
+        '申请人近半年非诉保全被申请人其他已结案金额',
+        '申请人未结案行政诉讼记录数',
+        '申请人累计刑事案件总数',
+        '申请人近半年已结民事案件被告金额合计',
+        '申请人破产案件数量',
+        '申请人被执行未结案案件数',
+        '申请人当前是否失信被执行人',
+        '申请人被告未结案金额',
+        '申请人3年内作为原告借贷纠纷已结案案件数量',
+        '申请人被执行未结案金额'
+      ];
+      for (const key of order) {
+        const v = normalizeValue(data[key]);
+        lines.push(key + ':');
+        lines.push(v === undefined ? '' : v);
+      }
+      lines.push('分析总结:');
+      lines.push(normalizeValue(data['分析总结'] ?? ''));
+      return lines.join('\n');
+    }
+
+    function sectionScene(raw) {
+      const obj = getFieldText(raw, '关联人申请场景还原信息');
+      const data = typeof obj === 'string' ? tryParseJson(obj) || {} : (obj || {});
+      const lines = [];
+      lines.push('关联人申请场景还原信息');
+      const order = [
+        'IP区县',
+        '反欺诈标签列表',
+        'LBS详细地址',
+        'LBS省份',
+        'IP',
+        'LBS城市',
+        'GPS',
+        'IP详细地址',
+        '区域',
+        'IP省份',
+        '特征指标',
+        'IP城市',
+        '消费贷决策标签',
+        '企业经营地址',
+        'LBS区县'
+      ];
+      for (const key of order) {
+        const rawVal = data[key];
+        let v = normalizeValue(rawVal);
+        if (key === '反欺诈标签列表' && Array.isArray(rawVal)) {
+          v = JSON.stringify(rawVal, null, 1).replace(/\n\s*/g, ' ');
+        }
+        if (key === 'GPS' && typeof rawVal === 'string') {
+          const parsed = tryParseJson(rawVal.trim());
+          if (parsed) v = JSON.stringify(parsed);
+        }
+        lines.push(key + ':');
+        lines.push(v === undefined ? '' : v);
+      }
+      lines.push('分析总结:');
+      lines.push(normalizeValue(data['分析总结'] ?? ''));
+      return lines.join('\n');
+    }
+
+    function sectionRiskRules(raw) {
+      const v = normalizeValue(raw['风险规则'] ?? '');
+      const lines = [];
+      lines.push('风险规则');
+      // The sample shows only a section title and then "分析总结:" with empty body.
+      lines.push('分析总结:');
+      if (v && v !== 'null') lines.push(v);
+      return lines.join('\n');
+    }
+
+    function sectionRepayment(raw) {
+      const obj = getFieldText(raw, '还款能力分析');
+      const data = typeof obj === 'string' ? tryParseJson(obj) || {} : (obj || {});
+      const lines = [];
+      lines.push('还款能力分析');
+      lines.push('近6个月税票流水收入:');
+      lines.push(normalizeValue(data['近6个月税票流水收入'] ?? ''));
+      lines.push('分析总结:');
+      lines.push(normalizeValue(data['分析总结'] ?? ''));
+      return lines.join('\n');
+    }
+
+    function sectionProfile(raw) {
+      const obj = getFieldText(raw, '基础画像');
+      const data = typeof obj === 'string' ? tryParseJson(obj) || {} : (obj || {});
+      const lines = [];
+      lines.push('基础画像');
+      const order = [
+        '主营生意行业分类',
+        '婚姻状况',
+        '民族',
+        '公司名称',
+        '学历',
+        '年龄',
+        '身份证地址'
+      ];
+      for (const key of order) {
+        const v = normalizeValue(data[key]);
+        lines.push(key + ':');
+        lines.push(v === undefined ? '' : v);
+      }
+      lines.push('分析总结:');
+      lines.push(normalizeValue(data['分析总结'] ?? ''));
+      return lines.join('\n');
+    }
+
+    function sectionCredit(raw) {
+      const obj = getFieldText(raw, '信用习惯');
+      const data = typeof obj === 'string' ? tryParseJson(obj) || {} : (obj || {});
+      const lines = [];
+      lines.push('信用习惯');
+      const order = [
+        '近24个月贷款贷记卡审批查询次数',
+        '未结清车贷余额',
+        '贷款近24个月还款记录中近12个月出现2及2以上的记录数',
+        '贷记卡近24个月还款记录中近12个月累计逾期次数',
+        '按身份证号查询，近3个月在银行机构申请次数',
+        '按身份证号查询，近3个月在非银机构申请次数',
+        '按身份证号查询，近1个月在银行机构申请次数',
+        '按身份证号查询，近12个月在非银机构申请次数',
+        '所有贷款余额',
+        '按身份证号查询，近1个月在非银机构申请次数',
+        '贷款近24个月还款记录中近12个月累计逾期次数',
+        '按身份证号查询，近6个月在非银机构申请次数',
+        '按身份证号查询，近6个月在银行机构申请次数',
+        '未结清房贷余额',
+        '按身份证号查询，近7天在非银机构申请次数',
+        '贷记卡近24个月还款记录中近12个月出现2及2以上的记录数',
+        '信用卡余额（包含贷记卡已用额度）',
+        '当前或有负债（对外担保）余额'
+      ];
+      for (const key of order) {
+        const v = normalizeValue(data[key]);
+        lines.push(key + ':');
+        lines.push(v === undefined ? '' : v);
+      }
+      lines.push('分析总结:');
+      lines.push(normalizeValue(data['分析总结'] ?? ''));
+      return lines.join('\n');
+    }
+
+    function buildFormatted(raw) {
+      const sections = [
+        sectionSmartInsights(raw),
+        sectionEnterprise(raw),
+        sectionJudicial(raw),
+        sectionScene(raw),
+        sectionRiskRules(raw),
+        sectionRepayment(raw),
+        sectionProfile(raw),
+        sectionCredit(raw)
+      ].filter(Boolean);
+      return sections.join('\n');
+    }
+
+    // Simple diff: line-by-line, then inline diff via LCS
+    function diffLines(a, b, { ignoreSpaces }) {
+      const aLines = a.split(/\r?\n/);
+      const bLines = b.split(/\r?\n/);
+      const max = Math.max(aLines.length, bLines.length);
+      const out = [];
+      for (let i = 0; i < max; i++) {
+        const left = aLines[i] ?? '';
+        const right = bLines[i] ?? '';
+        const l = ignoreSpaces ? normalizeLine(left) : left;
+        const r = ignoreSpaces ? normalizeLine(right) : right;
+        if (l === r) {
+          out.push('<div class="good">' + escapeHtml(aLines[i] ?? '') + '</div>');
+        } else {
+          out.push('<div class="bad">' + inlineDiff(aLines[i] ?? '', bLines[i] ?? '') + '</div>');
+        }
+      }
+      return out.join('\n');
+    }
+
+    function normalizeLine(s) {
+      return s.replace(/\s+/g, ' ').trim();
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/[&<>]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[ch]));
+    }
+
+    function inlineDiff(a, b) {
+      // Longest Common Subsequence to highlight differences
+      const m = a.length, n = b.length;
+      const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+      let i = 0, j = 0, out = '';
+      while (i < m && j < n) {
+        if (a[i] === b[j]) { out += escapeHtml(a[i]); i++; j++; }
+        else if (dp[i + 1][j] >= dp[i][j + 1]) { out += '<span class="mark">' + escapeHtml(a[i]) + '</span>'; i++; }
+        else { out += '<span class="mark"></span>'; j++; }
+      }
+      while (i < m) { out += '<span class="mark">' + escapeHtml(a[i++]) + '</span>'; }
+      return out;
+    }
+
+    function handleConvert() {
+      const rawText = dom.inputJson.value.trim();
+      let src = tryParseJson(rawText);
+      if (!src) {
+        alert('无法解析输入为 JSON，请检查格式');
+        return;
+      }
+      const formatted = buildFormatted(src);
+      dom.generated.textContent = formatted;
+      const expected = dom.inputExpected.value || '';
+      dom.diff.innerHTML = diffLines(formatted, expected, { ignoreSpaces: dom.ignoreSpaces.checked });
+    }
+
+    function handleClear() {
+      dom.inputJson.value = '';
+      dom.inputExpected.value = '';
+      dom.generated.textContent = '';
+      dom.diff.innerHTML = '';
+    }
+
+    dom.btnConvert.addEventListener('click', handleConvert);
+    dom.btnClear.addEventListener('click', handleClear);
+  </script>
+</body>
+</html>
+
